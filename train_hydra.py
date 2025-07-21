@@ -10,7 +10,7 @@ from scenario_tree_prediction_hydra import Encoder, Decoder
 from torch.utils.data import DataLoader
 from train_utils_hydra import *
 
-
+# 0721
 def train_epoch(data_loader, encoder, decoder, optimizer):
     epoch_loss = []
     epoch_metrics = []
