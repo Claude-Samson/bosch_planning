@@ -193,29 +193,15 @@ class ScoreDecoder(nn.Module):
         act = nn.ELU()           # 统一激活
 
         # ---------- 分类头 ----------
-        self.non_collision_head = nn.Sequential(
-            nn.Linear(dim, dim), act, nn.Linear(dim, 3)
-        )
-        self.drivable_head = nn.Sequential(
-            nn.Linear(dim, dim), act, nn.Linear(dim, 2)
-        )
-        self.direction_head = nn.Sequential(
-            nn.Linear(dim, dim), act, nn.Linear(dim, 3)
-        )
+        self.non_collision_head = MLPLayer(dim, dim, 3)
+        self.drivable_head = MLPLayer(dim, dim, 2)
+        self.direction_head = MLPLayer(dim, dim, 3)
+        self.TTC_head = MLPLayer(dim, dim, 2)
+        self.comfortable_head = MLPLayer(dim, dim, 2)
 
         # ---------- 其它回归 / 二元头 ----------
-        self.TTC_head = nn.Sequential(
-            nn.Linear(dim, dim), act, nn.Linear(dim, 1)
-        )
-        self.speed_head = nn.Sequential(
-            nn.Linear(dim, dim), act, nn.Linear(dim, 1)
-        )
-        self.progress_head = nn.Sequential(
-            nn.Linear(dim, dim), act, nn.Linear(dim, 1)
-        )
-        self.comfortable_head = nn.Sequential(
-            nn.Linear(dim, dim), act, nn.Linear(dim, 1)
-        )
+        self.speed_head = MLPLayer(dim, dim, 1)
+        self.progress_head = MLPLayer(dim, dim, 1)
 
     def forward(self, query: torch.Tensor) -> torch.Tensor:
         """
@@ -230,20 +216,22 @@ class ScoreDecoder(nn.Module):
         non_collision_logits = self.non_collision_head(query)  # [..., 3]
         drivable_logits      = self.drivable_head(query)       # [..., 2]
         direction_logits     = self.direction_head(query)      # [..., 3]
-        TTC_logit            = self.TTC_head(query)            # [..., 1]
-        speed_logit          = self.speed_head(query)          # [..., 1]
-        progress_logit       = self.progress_head(query)       # [..., 1]
-        comfortable_logit    = self.comfortable_head(query)    # [..., 1]
+        TTC                  = self.TTC_head(query)            # [..., 1]
+        speed                = torch.sigmoid(self.speed_head(query))          # [..., 1]
+        progress             = torch.sigmoid(self.progress_head(query))       # [..., 1]
+        # speed                = self.speed_head(query)
+        # progress             = self.progress_head(query)
+        comfortable          = self.comfortable_head(query)    # [..., 1]
 
         scores = torch.cat(
             [
                 non_collision_logits,
                 drivable_logits,
                 direction_logits,
-                TTC_logit,
-                speed_logit,
-                progress_logit,
-                comfortable_logit,
+                TTC,
+                speed,
+                progress,
+                comfortable,
             ],
             dim=-1,
         )

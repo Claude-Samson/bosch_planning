@@ -13,6 +13,13 @@ from train_utils_hydra import *
 # 0721
 def train_epoch(data_loader, encoder, decoder, optimizer):
     epoch_loss = []
+    epoch_collision_loss = []
+    epoch_dri_loss = []
+    epoch_dir_loss = []
+    epoch_TTC_loss = []
+    epoch_speed_loss = []
+    epoch_prog_loss = []
+    epoch_com_loss = []
     epoch_metrics = []
     encoder.train()
     decoder.train()
@@ -43,7 +50,7 @@ def train_epoch(data_loader, encoder, decoder, optimizer):
 
             planning_trajectory, pi, scores = \
                 decoder(encoder_outputs, planned_trajs, inputs['neighbor_agents_past'], 80)
-            loss = calc_loss(planned_trajs, planning_trajectory, pi, scores, \
+            loss, loss_non_collision, loss_drivable, loss_direction, loss_TTC, loss_speed, loss_progress, loss_comfortable = calc_loss(planned_trajs, planning_trajectory, pi, scores, \
                               ego_gt_future, scores_gt)
 
             # loss backward
@@ -56,7 +63,18 @@ def train_epoch(data_loader, encoder, decoder, optimizer):
             metrics = calc_metrics(planned_trajs, scores, ego_gt_future, scores_gt)
             epoch_metrics.append(metrics)
             epoch_loss.append(loss.item())
-            data_epoch.set_postfix(loss='{:.4f}'.format(np.mean(epoch_loss)))
+            epoch_collision_loss.append(loss_non_collision.item())
+            epoch_dri_loss.append(loss_drivable.item())
+            epoch_dir_loss.append(loss_direction.item())
+            epoch_TTC_loss.append(loss_TTC.item())
+            epoch_speed_loss.append(loss_speed.item())
+            epoch_prog_loss.append(loss_progress.item())
+            epoch_com_loss.append(loss_comfortable.item())
+            postfix_str = "loss: {:.4f}, col_loss: {:.4f}, dri_loss: {:.4f}, dir_loss: {:.4f}, TTC_loss: {:.4f}, speed_loss: {:.4f}, prog_loss: {:.4f}, com_loss: {:.4f} ".format(
+                np.mean(epoch_loss), np.mean(epoch_collision_loss), np.mean(epoch_dri_loss), np.mean(epoch_dir_loss), np.mean(epoch_TTC_loss), np.mean(epoch_speed_loss), np.mean(epoch_prog_loss), np.mean(epoch_com_loss)
+            )
+            data_epoch.set_postfix_str(postfix_str)
+
 
     # show metrics
     epoch_metrics = np.array(epoch_metrics)
@@ -72,6 +90,13 @@ def train_epoch(data_loader, encoder, decoder, optimizer):
 
 def valid_epoch(data_loader, encoder, decoder):
     epoch_loss = []
+    epoch_collision_loss = []
+    epoch_dri_loss = []
+    epoch_dir_loss = []
+    epoch_TTC_loss = []
+    epoch_speed_loss = []
+    epoch_prog_loss = []
+    epoch_com_loss = []
     epoch_metrics = []
     encoder.eval()
     decoder.eval()
@@ -101,14 +126,24 @@ def valid_epoch(data_loader, encoder, decoder):
 
                 planning_trajectory, pi, scores = \
                     decoder(encoder_outputs, planned_trajs, inputs['neighbor_agents_past'], 80)
-                loss = calc_loss(planned_trajs, planning_trajectory, pi, scores, \
+                loss, loss_non_collision, loss_drivable, loss_direction, loss_TTC, loss_speed, loss_progress, loss_comfortable = calc_loss(planned_trajs, planning_trajectory, pi, scores, \
                                 ego_gt_future, scores_gt)
  
             # compute metrics
             metrics = calc_metrics(planned_trajs, scores, ego_gt_future, scores_gt)
             epoch_metrics.append(metrics)
             epoch_loss.append(loss.item())
-            data_epoch.set_postfix(loss='{:.4f}'.format(np.mean(epoch_loss)))
+            epoch_collision_loss.append(loss_non_collision.item())
+            epoch_dri_loss.append(loss_drivable.item())
+            epoch_dir_loss.append(loss_direction.item())
+            epoch_TTC_loss.append(loss_TTC.item())
+            epoch_speed_loss.append(loss_speed.item())
+            epoch_prog_loss.append(loss_progress.item())
+            epoch_com_loss.append(loss_comfortable.item())
+            postfix_str = "loss: {:.4f}, col_loss: {:.4f}, dri_loss: {:.4f}, dir_loss: {:.4f}, TTC_loss: {:.4f}, speed_loss: {:.4f}, prog_loss: {:.4f}, com_loss: {:.4f} ".format(
+                np.mean(epoch_loss), np.mean(epoch_collision_loss), np.mean(epoch_dri_loss), np.mean(epoch_dir_loss), np.mean(epoch_TTC_loss), np.mean(epoch_speed_loss), np.mean(epoch_prog_loss), np.mean(epoch_com_loss)
+            )
+            data_epoch.set_postfix_str(postfix_str)
 
     # show metrics
     epoch_metrics = np.array(epoch_metrics)
@@ -137,11 +172,19 @@ def model_training(args):
     set_seed(args.seed)
 
     # set up model
-    encoder = Encoder().to(args.device)
-    logging.info("Encoder Params: {}".format(sum(p.numel() for p in encoder.parameters())))
-    decoder = Decoder(neighbors=args.num_neighbors, max_branch=args.num_candidates, \
-                      variable_cost=args.variable_weights).to(args.device)
-    logging.info("Decoder Params: {}".format(sum(p.numel() for p in decoder.parameters())))
+    if args.resume:
+        checkpoint = torch.load(args.resume)
+        encoder = Encoder().to(args.device)
+        encoder.load_state_dict(checkpoint['encoder'])
+        decoder = Decoder().to(args.device)
+        decoder.load_state_dict(checkpoint['decoder'])
+        logging.info("Model loaded from {}".format(args.resume))
+    else:
+        encoder = Encoder().to(args.device)
+        logging.info("Encoder Params: {}".format(sum(p.numel() for p in encoder.parameters())))
+        decoder = Decoder(neighbors=args.num_neighbors, max_branch=args.num_candidates, \
+                        variable_cost=args.variable_weights).to(args.device)
+        logging.info("Decoder Params: {}".format(sum(p.numel() for p in decoder.parameters())))
 
     # set up optimizer
     optimizer = optim.AdamW(list(encoder.parameters()) + list(decoder.parameters()), lr=args.learning_rate)
@@ -193,7 +236,7 @@ def model_training(args):
 if __name__ == "__main__":
     # Arguments
     parser = argparse.ArgumentParser(description='Training')
-    parser.add_argument('--name', type=str, help='log name', default="DTPP_training_score")
+    parser.add_argument('--name', type=str, help='log name', default="DTPP_training_score5")
     parser.add_argument('--seed', type=int, help='fix random seed', default=3407)
     parser.add_argument('--train_set', type=str, help='path to training data')
     parser.add_argument('--valid_set', type=str, help='path to validation data')
@@ -204,8 +247,11 @@ if __name__ == "__main__":
     parser.add_argument('--batch_size', type=int, help='batch size', default=64)
     parser.add_argument('--learning_rate', type=float, help='learning rate', default=4e-4)
     parser.add_argument('--device', type=str, help='run on which device', default='cuda')
+    parser.add_argument('--resume', type=str, help='resume from checkpoint', default=None)
+
     # args = parser.parse_args()
     args = parser.parse_args(['--train_set', '/home/ecn2sgh/nuplan/processed_data/train', '--valid_set', '/home/ecn2sgh/nuplan/processed_data/valid'])
+    # args = parser.parse_args(['--train_set', '/home/ecn2sgh/nuplan/processed_data/train', '--valid_set', '/home/ecn2sgh/nuplan/processed_data/valid', '--resume', '/home/mzh2sgh/nuplan/dttp0718nuplan/bosch_planning/training_log/DTPP_training_score4/model_epoch_30_valADE_4.5249.pth'])
 
 
     # Run model training

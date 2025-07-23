@@ -68,7 +68,7 @@ class DrivingData(Dataset):
 
         return ego, neighbors, map_lanes, map_crosswalks, route_lanes, ego_future_gt, neighbors_future_gt, planned_trajs, scores_gt
 
-NC_DIM, DRV_DIM, DIR_DIM = 3, 2, 3
+NC_DIM, DRV_DIM, DIR_DIM, TTC_DIM, COM_DIM = 3, 2, 3, 2, 2
 
 def calc_loss(ego, ego_regularization, pi, scores, ego_gt, scores_gt):
     mask = torch.ne(ego.sum(-1), 0)
@@ -83,19 +83,19 @@ def calc_loss(ego, ego_regularization, pi, scores, ego_gt, scores_gt):
     # score预测值
     non_collision_score, drivable_score, direction_score, TTC_score, speed_score, progress_score, comfortable_score = torch.split(
         scores,
-        [NC_DIM, DRV_DIM, DIR_DIM, 1, 1, 1, 1],
+        [NC_DIM, DRV_DIM, DIR_DIM, TTC_DIM, 1, 1, COM_DIM],
         dim=-1
     )                                     # 形状保持 [B,K,*]
     # 真值
     final_score_gt = scores_gt[:, :, 0]
 
-    non_collision_gt   = scores_gt[..., 1].long()      # [B,K] 取值 0/1/2
+    non_collision_gt   = (scores_gt[..., 1]*2).long()      # [B,K] 取值 0/1/2
     drivable_gt  = scores_gt[..., 2].long()      # [B,K] 取值 0/1
-    direction_gt  = scores_gt[..., 3].long()      # [B,K] 取值 0/1/2
-    TTC_gt  = scores_gt[..., 4]             # [B,K]   0~1
-    speed_gt  = scores_gt[..., 5]
-    progress_gt  = scores_gt[..., 6]
-    comfortable_gt = scores_gt[..., 7]
+    direction_gt  = (scores_gt[..., 3]*2).long()      # [B,K] 取值 0/1/2
+    TTC_gt  = scores_gt[..., 4].long()            # [B,K]   0/1
+    speed_gt  = scores_gt[..., 5].float()
+    progress_gt  = scores_gt[..., 6].float()
+    comfortable_gt = scores_gt[..., 7].long()
 
     # (a) 三 / 二分类：CrossEntropyLoss  (logits, labels)
     ce = nn.CrossEntropyLoss()
@@ -103,16 +103,17 @@ def calc_loss(ego, ego_regularization, pi, scores, ego_gt, scores_gt):
     loss_non_collision  = ce(non_collision_score.view(-1, NC_DIM),  non_collision_gt.view(-1))
     loss_drivable = ce(drivable_score.view(-1, DRV_DIM), drivable_gt.view(-1))
     loss_direction = ce(direction_score.view(-1, DIR_DIM), direction_gt.view(-1))
+    loss_TTC = ce(TTC_score.view(-1, TTC_DIM), TTC_gt.view(-1))
+    loss_comfortable = ce(comfortable_score.view(-1, COM_DIM), comfortable_gt.view(-1))
 
-    criterion = nn.BCEWithLogitsLoss()  # 内部做 sigmoid + BCE
+    # criterion = nn.BCEWithLogitsLoss()  # 内部做 sigmoid + BCE
+    criterion = nn.MSELoss()
     # loss_non_collision = criterion(non_collision_score, non_collision_gt)
     # loss_drivable = criterion(drivable_score, drivable_gt)
     # loss_direction = criterion(direction_score, direction_gt)
-    loss_TTC = criterion(TTC_score.squeeze(), TTC_gt)
-    loss_speed = criterion(speed_score.squeeze(), speed_gt)
-    loss_progress = criterion(progress_score.squeeze(), progress_gt)
-    loss_comfortable = criterion(comfortable_score.squeeze(), comfortable_gt)
-    score_loss = loss_non_collision + loss_drivable + loss_direction + loss_TTC + loss_speed + loss_progress + loss_comfortable
+    loss_speed = torch.sqrt(criterion(speed_score.squeeze(), speed_gt))
+    loss_progress = torch.sqrt(criterion(progress_score.squeeze(), progress_gt))
+    score_loss = 5*loss_non_collision + loss_drivable + loss_direction + loss_TTC + loss_speed + 5*loss_progress + loss_comfortable
 
     # loss = irl_loss + 0.1 * regularization_loss + score_loss
     loss = score_loss
@@ -127,25 +128,23 @@ def calc_loss(ego, ego_regularization, pi, scores, ego_gt, scores_gt):
         'total': score_loss.item()
     }
     # print(loss_dict)
-    return loss
+    return loss, loss_non_collision, loss_drivable, loss_direction, loss_TTC, loss_speed, loss_progress, loss_comfortable
 
+def calc_metrics(plan_trajectory, scores, ego_future, scores_gt):
 
-def calc_metrics(plan_trajectory, scores_pre, ego_future, scores_gt):
-
-    scores = torch.sigmoid(scores_pre)
     non_collision_score, drivable_score, direction_score, TTC_score, speed_score, progress_score, comfortable_score = torch.split(
     scores,
-    [NC_DIM, DRV_DIM, DIR_DIM, 1, 1, 1, 1],
+    [NC_DIM, DRV_DIM, DIR_DIM, TTC_DIM, 1, 1, COM_DIM],
     dim=-1
     )                                     # 形状保持 [B,K,*]
     # logits -> 概率
     nc_prob  = F.softmax(non_collision_score, dim=-1)    # [..., 3]
     dir_prob = F.softmax(direction_score, dim=-1)   # [..., 3]
     drv_prob = F.softmax(drivable_score, dim=-1)   # [..., 2]
-    TTC_score = TTC_score.squeeze()
+    TTC_prob = F.softmax(TTC_score, dim=-1)   # [..., 2]
     speed_score = speed_score.squeeze()
     progress_score = progress_score.squeeze()
-    comfortable_score = comfortable_score.squeeze()
+    comfortable_prob = F.softmax(comfortable_score, dim=-1)   # [..., 2]
     # 取最大类
     nc_label = nc_prob.argmax(-1)            # 0/1/2
     # 映射回标量
@@ -155,13 +154,22 @@ def calc_metrics(plan_trajectory, scores_pre, ego_future, scores_gt):
     drv_label = drv_prob.argmax(-1)            
     # 映射回标量
     label_to_score = torch.tensor([0.0, 1.0], device=nc_prob.device)
-    drivable_score = label_to_score[drv_label]   # [...,] 仅 0/0.5/1
+    drivable_score = label_to_score[drv_label]   # [...,] 仅 0/1
 
     dir_label = dir_prob.argmax(-1)         
     # 映射回标量
     label_to_score = torch.tensor([0.0, 0.5, 1.0], device=dir_prob.device)
     direction_score = label_to_score[dir_label]   # [...,] 仅 0/0.5/1
 
+    TTC_label = TTC_prob.argmax(-1)            
+    # 映射回标量
+    label_to_score = torch.tensor([0.0, 1.0], device=TTC_prob.device)
+    TTC_score = label_to_score[TTC_label]   # [...,] 仅 0/1
+
+    com_label = comfortable_prob.argmax(-1)            
+    # 映射回标量
+    label_to_score = torch.tensor([0.0, 1.0], device=comfortable_prob.device)
+    comfortable_score = label_to_score[com_label]   # [...,] 仅 0/1
 
     comfort_multi_score = torch.ones(scores_gt.shape[0], scores_gt.shape[1]).to('cuda')
     speed_limit_score = torch.ones(scores_gt.shape[0], scores_gt.shape[1]).to('cuda')
@@ -170,29 +178,27 @@ def calc_metrics(plan_trajectory, scores_pre, ego_future, scores_gt):
 
     final_score = non_collision_score * drivable_score * direction_score * comfort_multi_score * speed_limit_score * ( 5*progress_score + 5*TTC_score + 2*speed_score + 2*comfortable_score)/14
     best_idx = torch.argmax(final_score, dim=-1)
+    # best_score_pre = final_score[torch.arange(plan_trajectory.shape[0]), best_idx]
     plan_trajectory_pre = plan_trajectory[torch.arange(plan_trajectory.shape[0]), best_idx]
 
     final_score_gt = scores_gt[:, :, 0]
     best_idx_gt = torch.argmax(final_score_gt, dim=-1)
+    # best_score = final_score_gt[torch.arange(plan_trajectory.shape[0]), best_idx_gt]
     plan_trajectory_gt = plan_trajectory[torch.arange(plan_trajectory.shape[0]), best_idx_gt]
 
     plan_distance_score = torch.norm(plan_trajectory_pre[:, :, :2] - plan_trajectory_gt[:, :, :2], dim=-1)
-    idx_error = torch.abs((best_idx - best_idx_gt).float())
     plan_distance = torch.norm(plan_trajectory_pre[:, :, :2] - ego_future[:, :, :2], dim=-1)
+    score_error = torch.abs(final_score - final_score_gt)
+    non_collision_gt = scores_gt[..., 1].float()
+    non_collision_score_error = torch.abs(non_collision_score - non_collision_gt)
+
 
     # planning
     plannerADE = torch.mean(plan_distance)
     plannerFDE = torch.mean(plan_distance[:, -1])
     plannerADE_score = torch.mean(plan_distance_score)
     plannerFDE_score = torch.mean(plan_distance_score[:, -1])
-    idx_ADE = torch.mean(idx_error)
-    # print(idx_ADE.item())
-    # # prediction
-    # predictorADE = torch.mean(prediction_distance, dim=-1)
-    # predictorADE = torch.masked_select(predictorADE, neighbors_future_valid[:, :, 0, 0])
-    # predictorADE = torch.mean(predictorADE)
-    # predictorFDE = prediction_distance[:, :, -1]
-    # predictorFDE = torch.masked_select(predictorFDE, neighbors_future_valid[:, :, 0, 0])
-    # predictorFDE = torch.mean(predictorFDE)
+    score_ADE = torch.mean(score_error)
+    non_collision_score_ADE = torch.mean(non_collision_score_error)
 
-    return plannerADE.item(), plannerFDE.item(), plannerADE_score.item(), plannerFDE_score.item(), idx_ADE.item()
+    return plannerADE.item(), plannerFDE.item(), plannerADE_score.item(), plannerFDE_score.item(), score_ADE.item()
