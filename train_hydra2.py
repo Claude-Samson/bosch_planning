@@ -9,24 +9,17 @@ from tqdm import tqdm
 from scenario_tree_prediction_hydra import Encoder, Decoder
 from torch.utils.data import DataLoader
 from train_utils_hydra import *
-import torch.distributed as dist
-import torch.multiprocessing as mp
-import os
-
-
-
-def setup(rank, world_size):
-    os.environ['MASTER_ADDR'] = 'localhost'
-    os.environ['MASTER_PORT'] = '12355'
-    dist.init_process_group("nccl", rank=rank, world_size=world_size)
-    torch.cuda.set_device(rank)
-
-def cleanup():
-    dist.destroy_process_group()
 
 # 0721
-def train_epoch(data_loader, encoder, decoder, optimizer,device):
+def train_epoch(data_loader, encoder, decoder, optimizer):
     epoch_loss = []
+    epoch_collision_loss = []
+    epoch_dri_loss = []
+    epoch_dir_loss = []
+    epoch_TTC_loss = []
+    epoch_speed_loss = []
+    epoch_prog_loss = []
+    epoch_com_loss = []
     epoch_metrics = []
     encoder.train()
     decoder.train()
@@ -34,17 +27,16 @@ def train_epoch(data_loader, encoder, decoder, optimizer,device):
     with tqdm(data_loader, desc="Training", unit="batch") as data_epoch:
         for batch in data_epoch:
             # prepare data for predictor
-            #然后将函数体中所有 args.device 替换为 device。
             inputs = {
-                'ego_agent_past': batch[0].to(device),
-                'neighbor_agents_past': batch[1].to(device),
-                'map_lanes': batch[2].to(device),
-                'map_crosswalks': batch[3].to(device),
-                'route_lanes': batch[4].to(device)
+                'ego_agent_past': batch[0].to(args.device),
+                'neighbor_agents_past': batch[1].to(args.device),
+                'map_lanes': batch[2].to(args.device),
+                'map_crosswalks': batch[3].to(args.device),
+                'route_lanes': batch[4].to(args.device)
             }
 
-            ego_gt_future = batch[5].to(device)
-            neighbors_gt_future = batch[6].to(device)
+            ego_gt_future = batch[5].to(args.device)
+            neighbors_gt_future = batch[6].to(args.device)
             neighbors_future_valid = torch.ne(neighbors_gt_future[..., :3], 0)
 
             # encode
@@ -53,12 +45,12 @@ def train_epoch(data_loader, encoder, decoder, optimizer,device):
 
             # second stage prediction
             # second stage prediction
-            planned_trajs = batch[7].to(device)
-            scores_gt = batch[8].to(device)
+            planned_trajs = batch[7].to(args.device)
+            scores_gt = batch[8].to(args.device)
 
             planning_trajectory, pi, scores = \
                 decoder(encoder_outputs, planned_trajs, inputs['neighbor_agents_past'], 80)
-            loss = calc_loss(planned_trajs, planning_trajectory, pi, scores, \
+            loss, loss_non_collision, loss_drivable, loss_direction, loss_TTC, loss_speed, loss_progress, loss_comfortable = calc_loss(planned_trajs, planning_trajectory, pi, scores, \
                               ego_gt_future, scores_gt)
 
             # loss backward
@@ -71,7 +63,18 @@ def train_epoch(data_loader, encoder, decoder, optimizer,device):
             metrics = calc_metrics(planned_trajs, scores, ego_gt_future, scores_gt)
             epoch_metrics.append(metrics)
             epoch_loss.append(loss.item())
-            data_epoch.set_postfix(loss='{:.4f}'.format(np.mean(epoch_loss)))
+            epoch_collision_loss.append(loss_non_collision.item())
+            epoch_dri_loss.append(loss_drivable.item())
+            epoch_dir_loss.append(loss_direction.item())
+            epoch_TTC_loss.append(loss_TTC.item())
+            epoch_speed_loss.append(loss_speed.item())
+            epoch_prog_loss.append(loss_progress.item())
+            epoch_com_loss.append(loss_comfortable.item())
+            postfix_str = "loss: {:.4f}, col_loss: {:.4f}, dri_loss: {:.4f}, dir_loss: {:.4f}, TTC_loss: {:.4f}, speed_loss: {:.4f}, prog_loss: {:.4f}, com_loss: {:.4f} ".format(
+                np.mean(epoch_loss), np.mean(epoch_collision_loss), np.mean(epoch_dri_loss), np.mean(epoch_dir_loss), np.mean(epoch_TTC_loss), np.mean(epoch_speed_loss), np.mean(epoch_prog_loss), np.mean(epoch_com_loss)
+            )
+            data_epoch.set_postfix_str(postfix_str)
+
 
     # show metrics
     epoch_metrics = np.array(epoch_metrics)
@@ -85,8 +88,15 @@ def train_epoch(data_loader, encoder, decoder, optimizer,device):
     return np.mean(epoch_loss), epoch_metrics
 
 
-def valid_epoch(data_loader, encoder, decoder,device):
+def valid_epoch(data_loader, encoder, decoder):
     epoch_loss = []
+    epoch_collision_loss = []
+    epoch_dri_loss = []
+    epoch_dir_loss = []
+    epoch_TTC_loss = []
+    epoch_speed_loss = []
+    epoch_prog_loss = []
+    epoch_com_loss = []
     epoch_metrics = []
     encoder.eval()
     decoder.eval()
@@ -95,15 +105,15 @@ def valid_epoch(data_loader, encoder, decoder,device):
         for batch in data_epoch:
             # prepare data for predictor
             inputs = {
-                'ego_agent_past': batch[0].to(device),
-                'neighbor_agents_past': batch[1].to(device),
-                'map_lanes': batch[2].to(device),
-                'map_crosswalks': batch[3].to(device),
-                'route_lanes': batch[4].to(device)
+                'ego_agent_past': batch[0].to(args.device),
+                'neighbor_agents_past': batch[1].to(args.device),
+                'map_lanes': batch[2].to(args.device),
+                'map_crosswalks': batch[3].to(args.device),
+                'route_lanes': batch[4].to(args.device)
             }
 
-            ego_gt_future = batch[5].to(device)
-            neighbors_gt_future = batch[6].to(device)
+            ego_gt_future = batch[5].to(args.device)
+            neighbors_gt_future = batch[6].to(args.device)
             neighbors_future_valid = torch.ne(neighbors_gt_future[..., :3], 0)
 
             # predict
@@ -111,19 +121,29 @@ def valid_epoch(data_loader, encoder, decoder,device):
                 encoder_outputs = encoder(inputs)
 
                 # second stage prediction
-                planned_trajs = batch[7].to(device)
-                scores_gt = batch[8].to(device)
+                planned_trajs = batch[7].to(args.device)
+                scores_gt = batch[8].to(args.device)
 
                 planning_trajectory, pi, scores = \
                     decoder(encoder_outputs, planned_trajs, inputs['neighbor_agents_past'], 80)
-                loss = calc_loss(planned_trajs, planning_trajectory, pi, scores, \
+                loss, loss_non_collision, loss_drivable, loss_direction, loss_TTC, loss_speed, loss_progress, loss_comfortable = calc_loss(planned_trajs, planning_trajectory, pi, scores, \
                                 ego_gt_future, scores_gt)
  
             # compute metrics
             metrics = calc_metrics(planned_trajs, scores, ego_gt_future, scores_gt)
             epoch_metrics.append(metrics)
             epoch_loss.append(loss.item())
-            data_epoch.set_postfix(loss='{:.4f}'.format(np.mean(epoch_loss)))
+            epoch_collision_loss.append(loss_non_collision.item())
+            epoch_dri_loss.append(loss_drivable.item())
+            epoch_dir_loss.append(loss_direction.item())
+            epoch_TTC_loss.append(loss_TTC.item())
+            epoch_speed_loss.append(loss_speed.item())
+            epoch_prog_loss.append(loss_progress.item())
+            epoch_com_loss.append(loss_comfortable.item())
+            postfix_str = "loss: {:.4f}, col_loss: {:.4f}, dri_loss: {:.4f}, dir_loss: {:.4f}, TTC_loss: {:.4f}, speed_loss: {:.4f}, prog_loss: {:.4f}, com_loss: {:.4f} ".format(
+                np.mean(epoch_loss), np.mean(epoch_collision_loss), np.mean(epoch_dri_loss), np.mean(epoch_dir_loss), np.mean(epoch_TTC_loss), np.mean(epoch_speed_loss), np.mean(epoch_prog_loss), np.mean(epoch_com_loss)
+            )
+            data_epoch.set_postfix_str(postfix_str)
 
     # show metrics
     epoch_metrics = np.array(epoch_metrics)
@@ -137,17 +157,11 @@ def valid_epoch(data_loader, encoder, decoder,device):
     return np.mean(epoch_loss), epoch_metrics
 
 
-def model_training(rank, world_size, args):
+def model_training(args):
     # Logging
-    setup(rank, world_size)
-    device = torch.device(f"cuda:{rank}")
-    
-    args.device = device  # 可选：给旧代码留兼容性
-    
     log_path = f"./training_log/{args.name}/"
-    if rank ==0:
-        os.makedirs(log_path, exist_ok=True)
-        initLogging(log_file=log_path+'train.log')
+    os.makedirs(log_path, exist_ok=True)
+    initLogging(log_file=log_path+'train.log')
 
     logging.info("------------- {} -------------".format(args.name))
     logging.info("Batch size: {}".format(args.batch_size))
@@ -158,20 +172,19 @@ def model_training(rank, world_size, args):
     set_seed(args.seed)
 
     # set up model
-    encoder = Encoder().to(device)
-    logging.info("Encoder Params: {}".format(sum(p.numel() for p in encoder.parameters())))
-    decoder = Decoder(neighbors=args.num_neighbors, max_branch=args.num_candidates, \
-                      variable_cost=args.variable_weights).to(device)
-    logging.info("Decoder Params: {}".format(sum(p.numel() for p in decoder.parameters())))
-
-    # ✅ 这里封装为分布式模型
-    # encoder = torch.nn.parallel.DistributedDataParallel(encoder, device_ids=[rank])
-    # decoder = torch.nn.parallel.DistributedDataParallel(decoder, device_ids=[rank])
-    encoder = torch.nn.parallel.DistributedDataParallel(
-    encoder, device_ids=[rank], find_unused_parameters=True)
-
-    decoder = torch.nn.parallel.DistributedDataParallel(
-    decoder, device_ids=[rank], find_unused_parameters=True)
+    if args.resume:
+        checkpoint = torch.load(args.resume)
+        encoder = Encoder().to(args.device)
+        encoder.load_state_dict(checkpoint['encoder'])
+        decoder = Decoder().to(args.device)
+        decoder.load_state_dict(checkpoint['decoder'])
+        logging.info("Model loaded from {}".format(args.resume))
+    else:
+        encoder = Encoder().to(args.device)
+        logging.info("Encoder Params: {}".format(sum(p.numel() for p in encoder.parameters())))
+        decoder = Decoder(neighbors=args.num_neighbors, max_branch=args.num_candidates, \
+                        variable_cost=args.variable_weights).to(args.device)
+        logging.info("Decoder Params: {}".format(sum(p.numel() for p in decoder.parameters())))
 
     # set up optimizer
     optimizer = optim.AdamW(list(encoder.parameters()) + list(decoder.parameters()), lr=args.learning_rate)
@@ -184,85 +197,46 @@ def model_training(rank, world_size, args):
     # set up data loaders
     train_set = DrivingData(glob.glob(os.path.join(args.train_set, '*.npz')), args.num_neighbors, args.num_candidates)
     valid_set = DrivingData(glob.glob(os.path.join(args.valid_set, '*.npz')), args.num_neighbors, args.num_candidates)
-    # train_loader = DataLoader(train_set, batch_size=batch_size, num_workers=os.cpu_count())
-    # valid_loader = DataLoader(valid_set, batch_size=batch_size, num_workers=os.cpu_count())
-
-    train_sampler = torch.utils.data.distributed.DistributedSampler(train_set, num_replicas=world_size, rank=rank)
-    valid_sampler = torch.utils.data.distributed.DistributedSampler(valid_set, num_replicas=world_size, rank=rank)
-
-    train_loader = DataLoader(train_set, batch_size=batch_size, sampler=train_sampler, num_workers=4, pin_memory=True)
-    valid_loader = DataLoader(valid_set, batch_size=batch_size, sampler=valid_sampler, num_workers=4, pin_memory=True)
-    if rank == 0:
-            logging.info("Dataset Prepared: {} train, {} val".format(len(train_set), len(valid_set)))
-    #logging.info("Dataset Prepared: {} train data, {} validation data\n".format(len(train_set), len(valid_set)))
+    train_loader = DataLoader(train_set, batch_size=batch_size, num_workers=os.cpu_count())
+    valid_loader = DataLoader(valid_set, batch_size=batch_size, num_workers=os.cpu_count())
+    logging.info("Dataset Prepared: {} train data, {} validation data\n".format(len(train_set), len(valid_set)))
     
     # begin training
     for epoch in range(train_epochs):
-        train_sampler.set_epoch(epoch)
-        valid_sampler.set_epoch(epoch)
+        logging.info(f"Epoch {epoch+1}/{train_epochs}")
+        train_loss, train_metrics = train_epoch(train_loader, encoder, decoder, optimizer)
+        val_loss, val_metrics = valid_epoch(valid_loader, encoder, decoder)
 
-        if rank == 0:
-            logging.info(f"Epoch {epoch+1}/{args.train_epochs}")
-        #logging.info(f"Epoch {epoch+1}/{train_epochs}")
-        train_loss, train_metrics = train_epoch(train_loader, encoder, decoder, optimizer,device)
-        val_loss, val_metrics = valid_epoch(valid_loader, encoder, decoder,device)
+        # save to training log
+        log = {'epoch': epoch+1, 'loss': train_loss, 'lr': optimizer.param_groups[0]['lr'], 'val-loss': val_loss, 
+               'train-planningADE': train_metrics[0], 'train-planningFDE': train_metrics[1], 
+               'train-plannerADE_score': train_metrics[2], 'train-plannerFDE_score': train_metrics[3], 'train-scoreADE': train_metrics[4], 
+               'val-planningADE': val_metrics[0], 'val-planningFDE': val_metrics[1], 
+               'val-plannerADE_score': val_metrics[2], 'val-plannerFDE_score': val_metrics[3], 'val-scoreADE': val_metrics[4]}
 
+        if epoch == 0:
+            with open(f'./training_log/{args.name}/train_log.csv', 'w') as csv_file: 
+                writer = csv.writer(csv_file) 
+                writer.writerow(log.keys())
+                writer.writerow(log.values())
+        else:
+            with open(f'./training_log/{args.name}/train_log.csv', 'a') as csv_file: 
+                writer = csv.writer(csv_file)
+                writer.writerow(log.values())
+
+        # reduce learning rate
         scheduler.step()
 
-        if rank == 0:
-        
-            log = {'epoch': epoch+1, 'loss': train_loss, 'lr': optimizer.param_groups[0]['lr'], 'val-loss': val_loss, 
-                        'train-planningADE': train_metrics[0], 'train-planningFDE': train_metrics[1], 
-                        'train-plannerADE_score': train_metrics[2], 'train-plannerFDE_score': train_metrics[3], 'train-scoreADE': train_metrics[4], 
-                        'val-planningADE': val_metrics[0], 'val-planningFDE': val_metrics[1], 
-                        'val-plannerADE_score': val_metrics[2], 'val-plannerFDE_score': val_metrics[3], 'val-scoreADE': val_metrics[4]}
-            log_file = f'./training_log/{args.name}/train_log.csv'
-            if epoch == 0:
-                with open(log_file, 'w') as f:
-                    writer = csv.writer(f)
-                    writer.writerow(log.keys())
-                    writer.writerow(log.values())
-            else:
-                with open(log_file, 'a') as f:
-                    writer = csv.writer(f)
-                    writer.writerow(log.values())
-
-            torch.save({'encoder': encoder.state_dict(), 'decoder': decoder.state_dict()},
-                       f'training_log/{args.name}/model_epoch_{epoch+1}_valADE_{val_metrics[0]:.4f}.pth')
-            logging.info(f"Model saved at epoch {epoch+1}")
-        # # save to training log
-        # log = {'epoch': epoch+1, 'loss': train_loss, 'lr': optimizer.param_groups[0]['lr'], 'val-loss': val_loss, 
-        #        'train-planningADE': train_metrics[0], 'train-planningFDE': train_metrics[1], 
-        #        'train-plannerADE_score': train_metrics[2], 'train-plannerFDE_score': train_metrics[3], 'train-scoreADE': train_metrics[4], 
-        #        'val-planningADE': val_metrics[0], 'val-planningFDE': val_metrics[1], 
-        #        'val-plannerADE_score': val_metrics[2], 'val-plannerFDE_score': val_metrics[3], 'val-scoreADE': val_metrics[4]}
-
-        # if epoch == 0:
-        #     with open(f'./training_log/{args.name}/train_log.csv', 'w') as csv_file: 
-        #         writer = csv.writer(csv_file) 
-        #         writer.writerow(log.keys())
-        #         writer.writerow(log.values())
-        # else:
-        #     with open(f'./training_log/{args.name}/train_log.csv', 'a') as csv_file: 
-        #         writer = csv.writer(csv_file)
-        #         writer.writerow(log.values())
-
-        # # reduce learning rate
-        # scheduler.step()
-
-        # # save model at the end of epoch
-        # model = {'encoder': encoder.state_dict(), 'decoder': decoder.state_dict()}
-        # torch.save(model, f'training_log/{args.name}/model_epoch_{epoch+1}_valADE_{val_metrics[0]:.4f}.pth')
-        # logging.info(f"Model saved in training_log/{args.name}\n")
-    cleanup()
-
+        # save model at the end of epoch
+        model = {'encoder': encoder.state_dict(), 'decoder': decoder.state_dict()}
+        torch.save(model, f'training_log/{args.name}/model_epoch_{epoch+1}_valADE_{val_metrics[0]:.4f}.pth')
+        logging.info(f"Model saved in training_log/{args.name}\n")
 
 
 if __name__ == "__main__":
     # Arguments
-    os.environ["TORCH_DISTRIBUTED_DEBUG"] = "DETAIL"
     parser = argparse.ArgumentParser(description='Training')
-    parser.add_argument('--name', type=str, help='log name', default="DTPP_training_score3")
+    parser.add_argument('--name', type=str, help='log name', default="DTPP_training_score5")
     parser.add_argument('--seed', type=int, help='fix random seed', default=3407)
     parser.add_argument('--train_set', type=str, help='path to training data')
     parser.add_argument('--valid_set', type=str, help='path to validation data')
@@ -270,15 +244,15 @@ if __name__ == "__main__":
     parser.add_argument('--num_candidates', type=int, help='number of max candidate trajectories', default=30)
     parser.add_argument('--variable_weights', type=bool, help='use variable cost weights', default=False)
     parser.add_argument('--train_epochs', type=int, help='epochs of training', default=30)
-    parser.add_argument('--batch_size', type=int, help='batch size', default=32)
+    parser.add_argument('--batch_size', type=int, help='batch size', default=64)
     parser.add_argument('--learning_rate', type=float, help='learning rate', default=4e-4)
     parser.add_argument('--device', type=str, help='run on which device', default='cuda')
+    parser.add_argument('--resume', type=str, help='resume from checkpoint', default=None)
+
     # args = parser.parse_args()
     args = parser.parse_args(['--train_set', '/home/ecn2sgh/nuplan/processed_data/train', '--valid_set', '/home/ecn2sgh/nuplan/processed_data/valid'])
+    # args = parser.parse_args(['--train_set', '/home/ecn2sgh/nuplan/processed_data/train', '--valid_set', '/home/ecn2sgh/nuplan/processed_data/valid', '--resume', '/home/mzh2sgh/nuplan/dttp0718nuplan/bosch_planning/training_log/DTPP_training_score4/model_epoch_30_valADE_4.5249.pth'])
 
 
-    world_size = torch.cuda.device_count()
-    mp.spawn(model_training, args=(world_size, args), nprocs=world_size, join=True)
-
-    # # Run model training
-    # model_training(args)
+    # Run model training
+    model_training(args)
