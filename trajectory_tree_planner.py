@@ -449,7 +449,7 @@ class TreePlanner:
         # query the model
         parent_scores = {}
         trajs = [leaf.total_traj[1:] for leaf in leaves]
-        agent_trajectories, scores = self.predict(encoder_outputs, trajs, agent_states, self.first_stage_horizon*10)
+        scores = self.predict(encoder_outputs, trajs, agent_states, self.first_stage_horizon*10)
         indices = torch.topk(scores, self.n_candidates_expand)[1][0]
         pruned_leaves = []
         for i in indices:
