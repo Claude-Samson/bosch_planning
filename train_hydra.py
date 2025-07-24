@@ -11,7 +11,8 @@ from torch.utils.data import DataLoader
 from train_utils_hydra import *
 import torch.distributed as dist
 import torch.multiprocessing as mp
-import os
+import os#
+os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 
 
 
@@ -286,7 +287,7 @@ def model_training(rank, world_size, args):
 if __name__ == "__main__":
     # Arguments
     parser = argparse.ArgumentParser(description='Training')
-    parser.add_argument('--name', type=str, help='log name', default="DTPP_training_score6")
+    parser.add_argument('--name', type=str, help='log name', default="DTPP_training_score7")
     parser.add_argument('--seed', type=int, help='fix random seed', default=3407)
     parser.add_argument('--train_set', type=str, help='path to training data')
     parser.add_argument('--valid_set', type=str, help='path to validation data')
@@ -294,7 +295,7 @@ if __name__ == "__main__":
     parser.add_argument('--num_candidates', type=int, help='number of max candidate trajectories', default=30)
     parser.add_argument('--variable_weights', type=bool, help='use variable cost weights', default=False)
     parser.add_argument('--train_epochs', type=int, help='epochs of training', default=30)
-    parser.add_argument('--batch_size', type=int, help='batch size', default=32)
+    parser.add_argument('--batch_size', type=int, help='batch size', default=64)#
     parser.add_argument('--learning_rate', type=float, help='learning rate', default=4e-4)
     parser.add_argument('--device', type=str, help='run on which device', default='cuda')
     parser.add_argument('--resume', type=str, help='resume from checkpoint', default=None)
@@ -305,5 +306,6 @@ if __name__ == "__main__":
 
 
     # Run model training
-    world_size = torch.cuda.device_count()
+    # world_size = torch.cuda.device_count()
+    world_size = 1
     mp.spawn(model_training, args=(world_size, args), nprocs=world_size, join=True)
