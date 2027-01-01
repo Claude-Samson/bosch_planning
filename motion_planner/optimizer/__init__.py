@@ -3,6 +3,7 @@ from .corridor_2d import (
     RoadCorridorBuilder2D,
     RoadCorridorConfig2D,
     TimeLayeredCorridor2D,
+    build_local_body_footprints,
     build_local_vehicle_footprint,
     exact_heading_interval_support_max,
 )
@@ -21,6 +22,7 @@ __all__ = [
     "RoadCorridorConfig2D",
     "TimeLayeredCorridor2D",
     "TrajectoryOptimizer",
+    "build_local_body_footprints",
     "build_local_vehicle_footprint",
     "exact_heading_interval_support_max",
 ]

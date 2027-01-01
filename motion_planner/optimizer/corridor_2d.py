@@ -267,13 +267,17 @@ class HalfspacePolytope2D:
         margins = np.matmul(points, self.A.T) - self.b
         return np.maximum(np.max(margins, axis=-1), 0.0)
 
-    def is_non_empty(self, tol: float = 1e-7) -> bool:
+    def find_feasible_point(self, tol: float = 1e-7) -> F64Array | None:
+        """Return a deterministic feasible point x with A @ x <= b, or None if empty."""
         if not self.is_valid():
-            return False
+            return None
         a_rows = [(float(row[0]), float(row[1])) for row in self.A]
         b_vals = [float(val) for val in self.b]
-        ok, _ = _solve_low_dim_lp_2d(a_rows, b_vals, tol=tol)
-        return ok
+        ok, x = _solve_low_dim_lp_2d(a_rows, b_vals, tol=tol)
+        return x if ok else None
+
+    def is_non_empty(self, tol: float = 1e-7) -> bool:
+        return self.find_feasible_point(tol=tol) is not None
 
     def erode_by_footprint(
         self,
@@ -297,12 +301,30 @@ class HalfspacePolytope2D:
 
 @dataclass(frozen=True)
 class TimeLayeredCorridor2D:
-    """Segment-wise 2D spatiotemporal safety corridor (raw + ego-ref eroded polytopes)."""
+    """Segment-wise 2D spatiotemporal safety corridor supporting K >= 1 rigid bodies.
+
+    - `raw_polytopes` / `ego_ref_polytopes` / `segment_feasibility` / `heading_intervals`
+      correspond to Body 0 (base body / tractor) for backward compatibility.
+    - `body_raw_polytopes[k][seg]`, `body_ref_polytopes[k][seg]`, `body_feasibility[k][seg]`,
+      and `body_heading_intervals[k][seg]` hold the per-body corridors for all k in 0..K-1.
+    """
 
     raw_polytopes: tuple[HalfspacePolytope2D, ...]
     ego_ref_polytopes: tuple[HalfspacePolytope2D, ...]
     segment_feasibility: tuple[bool, ...]
     heading_intervals: tuple[tuple[float, float], ...]
+    body_raw_polytopes: tuple[tuple[HalfspacePolytope2D, ...], ...] = ()
+    body_ref_polytopes: tuple[tuple[HalfspacePolytope2D, ...], ...] = ()
+    body_feasibility: tuple[tuple[bool, ...], ...] = ()
+    body_heading_intervals: tuple[tuple[tuple[float, float], ...], ...] = ()
+
+    @property
+    def num_bodies(self) -> int:
+        return len(self.body_ref_polytopes) if self.body_ref_polytopes else 1
+
+    @property
+    def num_segments(self) -> int:
+        return len(self.ego_ref_polytopes)
 
 
 @dataclass(frozen=True)
@@ -315,23 +337,47 @@ class RoadCorridorConfig2D:
     curb_sample_stride_m: float = 4.0
 
 
-def build_local_vehicle_footprint(
+def build_local_body_footprints(
     params: BaseVehicleParams, include_margin: bool = True
-) -> F64Array:
-    """Return local body footprint corners (4, 2) around base reference point (rear axle).
+) -> tuple[F64Array, ...]:
+    """Return tuple of K local rigid-body footprints (4, 2) around each body's reference axle.
 
-    For single-body vehicles returns the exact car OBB; for articulated vehicles returns
-    the tractor body footprint (trailer swept envelope is checked separately in evaluation
-    and can optionally inflate lateral margin).
+    - SingleBodyParams (K=1): (car footprint around rear axle,)
+    - ArticulatedParams (K=2): (tractor footprint around tractor rear axle,
+                                trailer footprint around trailer axle)
     """
     m_lon = params.safety_margin_lon if include_margin else 0.0
     m_lat = params.safety_margin_lat if include_margin else 0.0
 
     if isinstance(params, ArticulatedParams):
-        front = params.tractor_wheelbase + params.tractor_front_overhang + m_lon
-        rear = params.tractor_rear_overhang + m_lon
-        half_w = 0.5 * params.tractor_width + m_lat
-    elif isinstance(params, SingleBodyParams):
+        t_front = params.tractor_wheelbase + params.tractor_front_overhang + m_lon
+        t_rear = params.tractor_rear_overhang + m_lon
+        t_hw = 0.5 * params.tractor_width + m_lat
+        tractor_fp = np.array(
+            [
+                [t_front, t_hw],
+                [-t_rear, t_hw],
+                [-t_rear, -t_hw],
+                [t_front, -t_hw],
+            ],
+            dtype=np.float64,
+        )
+
+        tr_front = params.trailer_wheelbase + params.trailer_front_overhang + m_lon
+        tr_rear = params.trailer_rear_overhang + m_lon
+        tr_hw = 0.5 * params.trailer_width + m_lat
+        trailer_fp = np.array(
+            [
+                [tr_front, tr_hw],
+                [-tr_rear, tr_hw],
+                [-tr_rear, -tr_hw],
+                [tr_front, -tr_hw],
+            ],
+            dtype=np.float64,
+        )
+        return (tractor_fp, trailer_fp)
+
+    if isinstance(params, SingleBodyParams):
         front = params.wheelbase + params.front_overhang + m_lon
         rear = params.rear_overhang + m_lon
         half_w = 0.5 * params.width + m_lat
@@ -340,7 +386,7 @@ def build_local_vehicle_footprint(
         rear = 1.0 + m_lon
         half_w = 1.25 + m_lat
 
-    return np.array(
+    body0 = np.array(
         [
             [front, half_w],
             [-rear, half_w],
@@ -349,6 +395,14 @@ def build_local_vehicle_footprint(
         ],
         dtype=np.float64,
     )
+    return (body0,)
+
+
+def build_local_vehicle_footprint(
+    params: BaseVehicleParams, include_margin: bool = True
+) -> F64Array:
+    """Return local Body-0 footprint corners (4, 2) around base reference point (rear axle)."""
+    return build_local_body_footprints(params, include_margin=include_margin)[0]
 
 
 class RoadCorridorBuilder2D:
@@ -366,10 +420,18 @@ class RoadCorridorBuilder2D:
         scene: SceneSnapshot,
         predictions: MultiModalPredictions,
         footprint_local: F64Array | None = None,
+        extra_body_seeds: Sequence[tuple[F64Array, F64Array, F64Array]] = (),
     ) -> TimeLayeredCorridor2D:
-        """Build segment-wise raw and footprint-eroded halfspace polytopes."""
+        """Build segment-wise raw and footprint-eroded halfspace polytopes for K >= 1 bodies.
+
+        Args:
+            seed_xy: (T, 2) Body-0 seed reference-point trajectory.
+            seed_yaw: (T,) Body-0 seed headings.
+            extra_body_seeds: Optional sequence of `(body_xy (T,2), body_yaw (T,), body_footprint (4,2))`
+                for bodies k = 1 .. K-1 (e.g., semi-trailer axle trajectory & trailer footprint).
+        """
         cfg = self.config
-        footprint = (
+        footprint0 = (
             footprint_local
             if footprint_local is not None
             else build_local_vehicle_footprint(scene.vehicle_params, include_margin=True)
@@ -390,45 +452,79 @@ class RoadCorridorBuilder2D:
             static_polys.append((idx, verts))
 
         num_segments = len(knot_indices) - 1
-        raw_list: list[HalfspacePolytope2D] = []
-        eroded_list: list[HalfspacePolytope2D] = []
-        feas_list: list[bool] = []
-        h_intervals: list[tuple[float, float]] = []
-
+        # Pre-collect dynamic polygons once per segment time window [t0, t1]
+        window_obs: list[list[tuple[int, F64Array]]] = []
         for seg_i in range(num_segments):
             t0 = int(knot_indices[seg_i])
             t1 = int(knot_indices[seg_i + 1])
-            seg_start = seed_xy[t0]
-            seg_end = seed_xy[t1]
-
-            # Gather dynamic obstacle OBBs across this segment's time window [t0, t1]
             dyn_polys = self._collect_dynamic_polygons_for_window(
                 predictions, t0, t1, id_offset=len(static_polys)
             )
-            all_obs = static_polys + dyn_polys
+            window_obs.append(static_polys + dyn_polys)
 
-            raw_poly = self._build_segment_raw_polytope(
-                seg_start, seg_end, curb_edges, all_obs, cfg
+        all_bodies: list[tuple[F64Array, F64Array, F64Array]] = [
+            (seed_xy, seed_yaw, footprint0),
+            *extra_body_seeds,
+        ]
+
+        body_raw_all: list[tuple[HalfspacePolytope2D, ...]] = []
+        body_eroded_all: list[tuple[HalfspacePolytope2D, ...]] = []
+        body_feas_all: list[tuple[bool, ...]] = []
+        body_h_all: list[tuple[tuple[float, float], ...]] = []
+
+        for b_xy, b_yaw, b_fp in all_bodies:
+            # Ensure local bounding window accommodates long bodies (e.g. semi-trailer front reach)
+            body_reach = float(np.max(np.linalg.norm(b_fp, axis=-1)))
+            body_cfg = (
+                RoadCorridorConfig2D(
+                    local_lon_margin_m=max(cfg.local_lon_margin_m, body_reach + 3.0),
+                    local_lat_margin_m=max(cfg.local_lat_margin_m, body_reach * 0.5 + 3.0),
+                    safety_margin_m=cfg.safety_margin_m,
+                    heading_tol_rad=cfg.heading_tol_rad,
+                    hard_mode_prob=cfg.hard_mode_prob,
+                    curb_sample_stride_m=cfg.curb_sample_stride_m,
+                )
+                if body_reach + 3.0 > cfg.local_lon_margin_m
+                else cfg
             )
 
-            # Heading interval along this segment + tolerance
-            seg_yaws = np.unwrap(seed_yaw[t0 : t1 + 1])
-            h_min = float(np.min(seg_yaws)) - cfg.heading_tol_rad
-            h_max = float(np.max(seg_yaws)) + cfg.heading_tol_rad
-            h_intervals.append((h_min, h_max))
+            raw_list: list[HalfspacePolytope2D] = []
+            eroded_list: list[HalfspacePolytope2D] = []
+            feas_list: list[bool] = []
+            h_intervals: list[tuple[float, float]] = []
 
-            eroded_poly = raw_poly.erode_by_footprint(footprint, h_min, h_max)
-            feasible = eroded_poly.is_non_empty()
+            for seg_i in range(num_segments):
+                t0 = int(knot_indices[seg_i])
+                t1 = int(knot_indices[seg_i + 1])
+                raw_poly = self._build_segment_raw_polytope(
+                    b_xy[t0], b_xy[t1], curb_edges, window_obs[seg_i], body_cfg
+                )
+                seg_yaws = np.unwrap(b_yaw[t0 : t1 + 1])
+                h_min = float(np.min(seg_yaws)) - cfg.heading_tol_rad
+                h_max = float(np.max(seg_yaws)) + cfg.heading_tol_rad
+                h_intervals.append((h_min, h_max))
 
-            raw_list.append(raw_poly)
-            eroded_list.append(eroded_poly)
-            feas_list.append(feasible)
+                eroded_poly = raw_poly.erode_by_footprint(b_fp, h_min, h_max)
+                feasible = eroded_poly.is_non_empty()
+
+                raw_list.append(raw_poly)
+                eroded_list.append(eroded_poly)
+                feas_list.append(feasible)
+
+            body_raw_all.append(tuple(raw_list))
+            body_eroded_all.append(tuple(eroded_list))
+            body_feas_all.append(tuple(feas_list))
+            body_h_all.append(tuple(h_intervals))
 
         return TimeLayeredCorridor2D(
-            raw_polytopes=tuple(raw_list),
-            ego_ref_polytopes=tuple(eroded_list),
-            segment_feasibility=tuple(feas_list),
-            heading_intervals=tuple(h_intervals),
+            raw_polytopes=body_raw_all[0],
+            ego_ref_polytopes=body_eroded_all[0],
+            segment_feasibility=body_feas_all[0],
+            heading_intervals=body_h_all[0],
+            body_raw_polytopes=tuple(body_raw_all),
+            body_ref_polytopes=tuple(body_eroded_all),
+            body_feasibility=tuple(body_feas_all),
+            body_heading_intervals=tuple(body_h_all),
         )
 
     def _extract_curb_edges(

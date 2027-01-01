@@ -28,7 +28,7 @@ from .corridor_2d import (
     RoadCorridorBuilder2D,
     RoadCorridorConfig2D,
     TimeLayeredCorridor2D,
-    build_local_vehicle_footprint,
+    build_local_body_footprints,
 )
 from .minco_spline import QuinticMincoBasis
 
@@ -41,6 +41,8 @@ class MincoOptimizerConfig:
     w_jerk: float = 0.25
     w_ref: float = 0.60
     w_corridor: float = 80.0
+    w_trailer_corridor: float = 80.0
+    w_articulation: float = 60.0
     w_esdf: float = 40.0
     w_dynamic_obs: float = 60.0
     w_speed: float = 15.0
@@ -103,7 +105,13 @@ class MincoTrajectoryOptimizer:
         dt = seeds[0].coarse_trajectory.dt
         num_steps = seeds[0].coarse_trajectory.num_steps
         basis, knot_indices = self._get_basis(num_steps, dt)
-        footprint = build_local_vehicle_footprint(scene.vehicle_params, include_margin=True)
+        footprints = build_local_body_footprints(scene.vehicle_params, include_margin=True)
+        footprint0 = footprints[0]
+        is_articulated = (
+            isinstance(scene.vehicle_params, ArticulatedParams)
+            and self.motion_model.aux_dim >= 2
+            and len(footprints) >= 2
+        )
 
         # Pre-extract ego initial Cartesian kinematics (p0, v0, a0)
         b0 = scene.ego_base_state
@@ -119,11 +127,23 @@ class MincoTrajectoryOptimizer:
         offsets = basis.make_init_offsets(p0, v0, a0)
 
         # Precompute ego body half-width / radius for ESDF & oriented-ellipse clearance
-        ego_half_w = float(np.max(np.abs(footprint[:, 1])))
+        ego_half_w = float(np.max(np.abs(footprint0[:, 1])))
         ego_radius_buf = ego_half_w + self.config.esdf_clearance_extra_m
+        trailer_radius_buf = (
+            float(np.max(np.abs(footprints[1][:, 1]))) + self.config.esdf_clearance_extra_m
+            if is_articulated
+            else ego_radius_buf
+        )
 
         # Pre-pack active dynamic agent modes (A_act, T, ...) for vectorized ellipse gradients
         packed_dyn = self._pack_dynamic_ellipses(predictions, num_steps, ego_half_w)
+        packed_dyn_trailer = (
+            self._pack_dynamic_ellipses(
+                predictions, num_steps, float(np.max(np.abs(footprints[1][:, 1])))
+            )
+            if is_articulated
+            else None
+        )
 
         base_out: list[F64Array] = []
         aux_out: list[F64Array] = []
@@ -135,9 +155,22 @@ class MincoTrajectoryOptimizer:
             seed_yaw = seed_base[:, BaseStateIndex.HEADING]
             seed_v = seed_base[:, BaseStateIndex.V]
 
-            # Build SANDO-style 2D time-layered halfspace corridor for this seed
+            # Build SANDO-style 2D time-layered halfspace corridor for Body 0 (+ Body 1 trailer if articulated)
             corridor: TimeLayeredCorridor2D | None = None
             if self.config.use_corridor_polytopes:
+                extra_bodies: list[tuple[F64Array, F64Array, F64Array]] = []
+                if is_articulated:
+                    assert isinstance(scene.vehicle_params, ArticulatedParams)
+                    theta2_0 = (
+                        float(scene.ego_aux_state[ArticulatedAuxIndex.THETA2])
+                        if len(scene.ego_aux_state) >= 1
+                        else h0
+                    )
+                    tr_xy, tr_yaw = self._rollout_trailer_seed(
+                        seed_base, scene.vehicle_params, theta2_0, dt
+                    )
+                    extra_bodies.append((tr_xy, tr_yaw, footprints[1]))
+
                 corridor = self.corridor_builder.build(
                     seed_xy=seed_xy,
                     seed_yaw=seed_yaw,
@@ -145,7 +178,8 @@ class MincoTrajectoryOptimizer:
                     corridor_ref=seed.corridor_ref,
                     scene=scene,
                     predictions=predictions,
-                    footprint_local=footprint,
+                    footprint_local=footprint0,
+                    extra_body_seeds=extra_bodies,
                 )
 
             # Initialize z0 = [q_1..q_M, v_M] directly from seed knot positions & terminal velocity
@@ -172,6 +206,8 @@ class MincoTrajectoryOptimizer:
                     corridor=corridor,
                     packed_dyn=packed_dyn,
                     ego_esdf_radius=ego_radius_buf,
+                    packed_dyn_trailer=packed_dyn_trailer,
+                    trailer_esdf_radius=trailer_radius_buf,
                 )
                 return cost, grad_z.ravel()
 
@@ -221,6 +257,8 @@ class MincoTrajectoryOptimizer:
         corridor: TimeLayeredCorridor2D | None,
         packed_dyn: dict[str, F64Array] | None,
         ego_esdf_radius: float,
+        packed_dyn_trailer: dict[str, F64Array] | None = None,
+        trailer_esdf_radius: float | None = None,
     ) -> tuple[float, F64Array]:
         """Compute total scalar objective and exact analytical gradient dL/dz (M+1, 2)."""
         cfg = self.config
@@ -353,8 +391,253 @@ class MincoTrajectoryOptimizer:
             grad_a[1:, 0] += dl_dk * (-vy * inv_vn3)
             grad_a[1:, 1] += dl_dk * (vx * inv_vn3)
 
+        # 9. Coupled multi-body articulated trailer constraints + exact reverse-mode adjoint
+        if isinstance(p, ArticulatedParams) and self.motion_model.aux_dim >= 2:
+            tr_cost, tr_gp, tr_gv, tr_ga = self._evaluate_articulated_trailer_adjoint(
+                pos=pos,
+                vel=vel,
+                acc=acc,
+                params=p,
+                scene=scene,
+                knot_indices=knot_indices,
+                corridor=corridor,
+                packed_dyn_trailer=packed_dyn_trailer if packed_dyn_trailer is not None else packed_dyn,
+                trailer_esdf_radius=trailer_esdf_radius if trailer_esdf_radius is not None else ego_esdf_radius,
+                dt=dt,
+            )
+            total_cost += tr_cost
+            grad_p += tr_gp
+            grad_v += tr_gv
+            grad_a += tr_ga
+
         grad_z = basis.backprop(grad_p, grad_v, grad_a, grad_j)
         return float(total_cost), grad_z
+
+    def _evaluate_articulated_trailer_adjoint(
+        self,
+        pos: F64Array,
+        vel: F64Array,
+        acc: F64Array,
+        params: ArticulatedParams,
+        scene: SceneSnapshot,
+        knot_indices: Sequence[int],
+        corridor: TimeLayeredCorridor2D | None,
+        packed_dyn_trailer: dict[str, F64Array] | None,
+        trailer_esdf_radius: float,
+        dt: float,
+    ) -> tuple[float, F64Array, F64Array, F64Array]:
+        """Forward trailer ODE + exact reverse-mode adjoint backprop to tractor (pos, vel, acc).
+
+        Evaluates trailer corridor, trailer ESDF, trailer dynamic oriented-ellipse avoidance,
+        and articulation/anti-jackknife constraint, propagating gradients backward in time
+        so the tractor naturally swings wide before tight turns/obstacles.
+        """
+        cfg = self.config
+        n_steps = len(pos)
+        h_off = float(params.hitch_offset)
+        l2 = float(params.trailer_wheelbase)
+        dc = float(params.trailer_axle_to_center)
+        eps_v = 0.25
+
+        vx = vel[:, 0]
+        vy = vel[:, 1]
+        ax = acc[:, 0]
+        ay = acc[:, 1]
+        v2 = vx * vx + vy * vy + eps_v
+        v_norm = np.sqrt(v2)
+        c1 = vx / v_norm
+        s1 = vy / v_norm
+        cross = vx * ay - vy * ax
+        omega1 = cross / v2
+
+        # 1. Forward Euler rollout of exact articulated trailer ODE
+        theta2 = np.empty(n_steps, dtype=np.float64)
+        theta2[0] = (
+            float(scene.ego_aux_state[ArticulatedAuxIndex.THETA2])
+            if len(scene.ego_aux_state) >= 1
+            else float(scene.ego_base_state[BaseStateIndex.HEADING])
+        )
+        c2 = np.empty(n_steps, dtype=np.float64)
+        s2 = np.empty(n_steps, dtype=np.float64)
+        sin_g = np.empty(n_steps, dtype=np.float64)
+        cos_g = np.empty(n_steps, dtype=np.float64)
+
+        for t in range(n_steps - 1):
+            c2[t] = float(np.cos(theta2[t]))
+            s2[t] = float(np.sin(theta2[t]))
+            sin_g[t] = s1[t] * c2[t] - c1[t] * s2[t]
+            cos_g[t] = c1[t] * c2[t] + s1[t] * s2[t]
+            theta2_dot = (v_norm[t] / l2) * sin_g[t] - (h_off / l2) * omega1[t] * cos_g[t]
+            theta2[t + 1] = theta2[t] + dt * theta2_dot
+
+        c2[-1] = float(np.cos(theta2[-1]))
+        s2[-1] = float(np.sin(theta2[-1]))
+        sin_g[-1] = s1[-1] * c2[-1] - c1[-1] * s2[-1]
+        cos_g[-1] = c1[-1] * c2[-1] + s1[-1] * s2[-1]
+
+        # Trailer axle position p2 and box center p2c
+        p2 = np.empty_like(pos)
+        p2[:, 0] = pos[:, 0] - h_off * c1 - l2 * c2
+        p2[:, 1] = pos[:, 1] - h_off * s1 - l2 * s2
+
+        p2c = np.empty_like(pos)
+        p2c[:, 0] = p2[:, 0] + dc * c2
+        p2c[:, 1] = p2[:, 1] + dc * s2
+
+        # 2. Evaluate trailer costs & accumulate direct partials (bar_p2, bar_p2c, bar_cos_g)
+        total_cost = 0.0
+        bar_p2 = np.zeros_like(pos)
+        bar_p2c = np.zeros_like(pos)
+        bar_cos_g = np.zeros(n_steps, dtype=np.float64)
+        bar_sin_g = np.zeros(n_steps, dtype=np.float64)
+
+        # 2a. Trailer SANDO Halfspace Corridor (Body 1)
+        if (
+            corridor is not None
+            and corridor.num_bodies >= 2
+            and cfg.w_trailer_corridor > 0.0
+        ):
+            tr_polys = corridor.body_ref_polytopes[1]
+            tr_feas = corridor.body_feasibility[1]
+            for seg_i, poly in enumerate(tr_polys):
+                if not tr_feas[seg_i] or not poly.is_valid():
+                    continue
+                t0 = max(int(knot_indices[seg_i]), 1)
+                t1 = int(knot_indices[seg_i + 1]) + 1
+                if t0 >= t1:
+                    continue
+                viol = p2[t0:t1] @ poly.A.T - poly.b[None, :]
+                pos_v = np.maximum(viol, 0.0)
+                if np.any(pos_v > 0.0):
+                    total_cost += cfg.w_trailer_corridor * dt * float(np.sum(pos_v**3))
+                    bar_p2[t0:t1] += (3.0 * cfg.w_trailer_corridor * dt) * ((pos_v**2) @ poly.A)
+
+        # 2b. Trailer 2D ESDF constraint at trailer center
+        if scene.esdf_map is not None and cfg.w_esdf > 0.0:
+            dists, esdf_grad = scene.esdf_map.query_distance_and_gradient(
+                p2c[1:], clamp_to_border=True
+            )
+            esdf_viol = np.maximum(trailer_esdf_radius - dists, 0.0)
+            if np.any(esdf_viol > 0.0):
+                total_cost += cfg.w_esdf * dt * float(np.sum(esdf_viol**3))
+                bar_p2c[1:] -= (3.0 * cfg.w_esdf * dt) * (esdf_viol**2)[:, None] * esdf_grad
+
+        # 2c. Trailer oriented-ellipse dynamic obstacle avoidance at trailer center
+        if packed_dyn_trailer is not None and cfg.w_dynamic_obs > 0.0:
+            centers = packed_dyn_trailer["centers"][:, 1:]
+            cos_h = packed_dyn_trailer["cos_h"][:, 1:]
+            sin_h = packed_dyn_trailer["sin_h"][:, 1:]
+            inv_rlon2 = packed_dyn_trailer["inv_rlon2"][:, 1:]
+            inv_rlat2 = packed_dyn_trailer["inv_rlat2"][:, 1:]
+            weights = packed_dyn_trailer["weights"]
+
+            dxy = p2c[None, 1:, :] - centers
+            dx = dxy[..., 0]
+            dy = dxy[..., 1]
+            lx = cos_h * dx + sin_h * dy
+            ly = -sin_h * dx + cos_h * dy
+            rho2 = (lx * lx) * inv_rlon2 + (ly * ly) * inv_rlat2
+            viol = np.maximum(1.0 - rho2, 0.0)
+            if np.any(viol > 0.0):
+                w_scale = (cfg.w_dynamic_obs * dt) * weights[:, None]
+                total_cost += float(np.sum(w_scale * (viol**3)))
+                coeff = -3.0 * w_scale * (viol**2)
+                d_lx = 2.0 * lx * inv_rlon2
+                d_ly = 2.0 * ly * inv_rlat2
+                bar_p2c[1:, 0] += np.sum(coeff * (cos_h * d_lx - sin_h * d_ly), axis=0)
+                bar_p2c[1:, 1] += np.sum(coeff * (sin_h * d_lx + cos_h * d_ly), axis=0)
+
+        # 2d. Articulation / anti-jackknife constraint: cos(gamma) >= cos(max_articulation_angle)
+        if cfg.w_articulation > 0.0:
+            cos_lim = float(np.cos(params.max_articulation_angle))
+            art_viol = np.maximum(cos_lim - cos_g[1:], 0.0)
+            if np.any(art_viol > 0.0):
+                total_cost += cfg.w_articulation * dt * float(np.sum(art_viol**3))
+                bar_cos_g[1:] += (-3.0 * cfg.w_articulation * dt) * (art_viol**2)
+
+        # 3. Exact reverse-mode adjoint backprop
+        bar_theta2 = np.zeros(n_steps, dtype=np.float64)
+        bar_p2 += bar_p2c
+        bar_theta2 += dc * (-s2 * bar_p2c[:, 0] + c2 * bar_p2c[:, 1])
+
+        grad_p = bar_p2.copy()
+        bar_c1 = -h_off * bar_p2[:, 0]
+        bar_s1 = -h_off * bar_p2[:, 1]
+        bar_theta2 += -l2 * (-s2 * bar_p2[:, 0] + c2 * bar_p2[:, 1])
+
+        bar_v_scalar = np.zeros(n_steps, dtype=np.float64)
+        bar_omega1 = np.zeros(n_steps, dtype=np.float64)
+
+        for t in range(n_steps - 1, -1, -1):
+            if t < n_steps - 1:
+                lam = bar_theta2[t + 1] * dt
+                bar_v_scalar[t] += lam * sin_g[t] / l2
+                bar_omega1[t] += -lam * h_off * cos_g[t] / l2
+                bar_sin_g[t] += lam * v_norm[t] / l2
+                bar_cos_g[t] += -lam * h_off * omega1[t] / l2
+                bar_theta2[t] += bar_theta2[t + 1]
+
+            bsg = bar_sin_g[t]
+            bcg = bar_cos_g[t]
+            if bsg != 0.0 or bcg != 0.0:
+                bar_c1[t] += -s2[t] * bsg + c2[t] * bcg
+                bar_s1[t] += c2[t] * bsg + s2[t] * bcg
+                bar_c2 = s1[t] * bsg + c1[t] * bcg
+                bar_s2 = -c1[t] * bsg + s1[t] * bcg
+                bar_theta2[t] += -s2[t] * bar_c2 + c2[t] * bar_s2
+
+        # 4. Map (bar_c1, bar_s1, bar_v_scalar, bar_omega1) -> (grad_v, grad_a)
+        inv_v = 1.0 / v_norm
+        inv_v2 = 1.0 / v2
+        inv_v3 = inv_v * inv_v2
+        inv_v4 = inv_v2 * inv_v2
+
+        grad_v = np.zeros_like(vel)
+        grad_a = np.zeros_like(acc)
+
+        grad_v[:, 0] += bar_c1 * (inv_v - vx * vx * inv_v3) + bar_s1 * (-vx * vy * inv_v3)
+        grad_v[:, 1] += bar_c1 * (-vx * vy * inv_v3) + bar_s1 * (inv_v - vy * vy * inv_v3)
+
+        grad_v[:, 0] += bar_v_scalar * (vx * inv_v)
+        grad_v[:, 1] += bar_v_scalar * (vy * inv_v)
+
+        grad_v[:, 0] += bar_omega1 * (ay * inv_v2 - 2.0 * cross * vx * inv_v4)
+        grad_v[:, 1] += bar_omega1 * (-ax * inv_v2 - 2.0 * cross * vy * inv_v4)
+        grad_a[:, 0] += bar_omega1 * (-vy * inv_v2)
+        grad_a[:, 1] += bar_omega1 * (vx * inv_v2)
+
+        return total_cost, grad_p, grad_v, grad_a
+
+    @staticmethod
+    def _rollout_trailer_seed(
+        seed_base: F64Array,
+        params: ArticulatedParams,
+        theta2_0: float,
+        dt: float,
+    ) -> tuple[F64Array, F64Array]:
+        """Compute trailer axle seed trajectory (T, 2) and headings (T,) from tractor seed."""
+        n_steps = len(seed_base)
+        xy1 = seed_base[:, :2]
+        th1 = seed_base[:, BaseStateIndex.HEADING]
+        v = seed_base[:, BaseStateIndex.V]
+        yr1 = seed_base[:, BaseStateIndex.YAW_RATE]
+
+        th2 = np.empty(n_steps, dtype=np.float64)
+        th2[0] = theta2_0
+        for t in range(1, n_steps):
+            gamma = float(wrap_to_pi(th1[t - 1] - th2[t - 1]))
+            yr2 = (
+                (float(v[t - 1]) / params.trailer_wheelbase) * np.sin(gamma)
+                - (params.hitch_offset / params.trailer_wheelbase)
+                * float(yr1[t - 1])
+                * np.cos(gamma)
+            )
+            th2[t] = float(wrap_to_pi(th2[t - 1] + yr2 * dt))
+
+        tr_xy = np.empty((n_steps, 2), dtype=np.float64)
+        tr_xy[:, 0] = xy1[:, 0] - params.hitch_offset * np.cos(th1) - params.trailer_wheelbase * np.cos(th2)
+        tr_xy[:, 1] = xy1[:, 1] - params.hitch_offset * np.sin(th1) - params.trailer_wheelbase * np.sin(th2)
+        return tr_xy, th2
 
     def _pack_dynamic_ellipses(
         self,
