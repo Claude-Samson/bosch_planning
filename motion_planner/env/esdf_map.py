@@ -86,6 +86,77 @@ class ESDFMap:
             out[in_bounds] = val
         return out.reshape(orig_shape)
 
+    def query_distance_and_gradient(
+        self,
+        xy: F64Array,
+        out_of_bounds_value: float = -10.0,
+        clamp_to_border: bool = False,
+    ) -> tuple[F64Array, F64Array]:
+        """Return bilinearly interpolated signed distance and world-frame gradient (..., 2)."""
+        orig_shape = xy.shape[:-1]
+        pts = xy.reshape(-1, 2)
+        px = self.world_to_pixel(pts)
+        cols = px[:, 0]
+        rows = px[:, 1]
+
+        in_bounds = (
+            (cols >= 0.0)
+            & (cols <= self.width - 1.0)
+            & (rows >= 0.0)
+            & (rows <= self.height - 1.0)
+        )
+        if clamp_to_border:
+            cols_eval = np.clip(cols, 0.0, self.width - 1.0)
+            rows_eval = np.clip(rows, 0.0, self.height - 1.0)
+            eval_mask = np.ones(len(pts), dtype=bool)
+        else:
+            cols_eval = cols
+            rows_eval = rows
+            eval_mask = in_bounds
+
+        dist_out = np.full(len(pts), out_of_bounds_value, dtype=np.float64)
+        grad_out = np.zeros((len(pts), 2), dtype=np.float64)
+
+        if np.any(eval_mask):
+            c = cols_eval[eval_mask]
+            r = rows_eval[eval_mask]
+            c0 = np.minimum(np.floor(c).astype(np.int64), self.width - 2)
+            r0 = np.minimum(np.floor(r).astype(np.int64), self.height - 2)
+            c1 = c0 + 1
+            r1 = r0 + 1
+            wc = c - c0
+            wr = r - r0
+
+            f00 = self.sdf[r0, c0]
+            f01 = self.sdf[r0, c1]
+            f10 = self.sdf[r1, c0]
+            f11 = self.sdf[r1, c1]
+
+            dist_out[eval_mask] = (
+                (1.0 - wr) * (1.0 - wc) * f00
+                + (1.0 - wr) * wc * f01
+                + wr * (1.0 - wc) * f10
+                + wr * wc * f11
+            )
+
+            # Analytical derivatives w.r.t. local x (col * res) and local y (-row * res)
+            df_dcol = (1.0 - wr) * (f01 - f00) + wr * (f11 - f10)
+            df_drow = (1.0 - wc) * (f10 - f00) + wc * (f11 - f01)
+            df_dx_local = df_dcol / self.resolution
+            df_dy_local = -df_drow / self.resolution
+
+            # Zero gradient on clamped out-of-bounds points so L-BFGS-B stays smooth
+            if clamp_to_border:
+                df_dx_local = np.where(in_bounds, df_dx_local, 0.0)
+                df_dy_local = np.where(in_bounds, df_dy_local, 0.0)
+
+            # Rotate gradient from ego-local frame back to world frame
+            ca, sa = np.cos(self.angle), np.sin(self.angle)
+            grad_out[eval_mask, 0] = ca * df_dx_local - sa * df_dy_local
+            grad_out[eval_mask, 1] = sa * df_dx_local + ca * df_dy_local
+
+        return dist_out.reshape(orig_shape), grad_out.reshape(orig_shape + (2,))
+
     @classmethod
     def from_polygons(
         cls,
