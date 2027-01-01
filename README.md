@@ -43,6 +43,8 @@ pip install -e ".[dev]"
 pytest -v tests/
 # 运行离线闭环多车型/多场景基准对比表
 python -m motion_planner.sim.benchmark
+# 在真实 NuPlan mini 数据集上运行闭环评测（需安装 nuplan-devkit 并指定数据/地图路径）
+python -m motion_planner.adapters.nuplan_runner --max-scenarios 3 --num-steps 20
 ```
 
 最小调用示例（可在单刚体乘用车与铰接半挂车之间一行切换）：
