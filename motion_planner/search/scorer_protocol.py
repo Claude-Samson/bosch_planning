@@ -63,24 +63,41 @@ class HeuristicRuleScorer:
         max_prog = max(float(np.max(progress)), 1.0)
         prog_score = progress / max_prog
 
-        # 2. Minimum Euclidean clearance to predicted dynamic agents & static obstacles
-        min_dist = np.full(n_batch, 50.0, dtype=np.float64)
+        # 2. Risk-aware clearance to predicted multi-modal dynamic agents & static obstacles
+        dyn_clearance_pen = np.zeros(n_batch, dtype=np.float64)
+        dyn_collision_pen = np.zeros(n_batch, dtype=np.float64)
 
         if predictions.num_agents > 0 and predictions.num_steps > 0:
             t_cmp = min(n_steps, predictions.num_steps)
-            # predictions.poses: (A, M, T_pred, 3) -> check against all modes weighted/min
             pred_xy = predictions.poses[:, :, :t_cmp, :2]  # (A, M, t_cmp, 2)
-            # Expand ego xy: (N, 1, 1, t_cmp, 2)
             diff = xy[:, None, None, :t_cmp, :] - pred_xy[None, :, :, :, :]
             dists = np.linalg.norm(diff, axis=-1)  # (N, A, M, t_cmp)
-            # Subtract rough agent half-length + ego safety buffer
             agent_rad = 0.5 * np.hypot(predictions.shapes[:, 0], predictions.shapes[:, 1])
             adj_dists = dists - agent_rad[None, :, None, None]
             if predictions.uncertainty_radii is not None:
                 u_rad = np.max(predictions.uncertainty_radii[:, :, :t_cmp, :], axis=-1)
                 adj_dists = adj_dists - u_rad[None, :, :, :]
-            min_dist = np.minimum(min_dist, adj_dists.min(axis=(1, 2, 3)))
 
+            min_d_am = adj_dists.min(axis=-1)  # (N, A, M)
+            probs = np.clip(predictions.mode_probs, 0.0, 1.0)  # (A, M)
+            active = probs > 0.0
+
+            mode_clear_pen = np.where(
+                active[None, :, :] & (min_d_am < self.min_clearance_radius),
+                np.clip((self.min_clearance_radius - min_d_am) / self.min_clearance_radius, 0.0, 1.0),
+                0.0,
+            )
+            mode_hit = np.where(active[None, :, :] & (min_d_am < 1.0), 1.0, 0.0)
+
+            dyn_clearance_pen = np.minimum(
+                (mode_clear_pen * probs[None, :, :]).sum(axis=(1, 2)), 2.0
+            )
+            dyn_collision_pen = 10.0 * np.minimum(
+                (mode_hit * probs[None, :, :]).sum(axis=(1, 2)), 1.5
+            )
+
+        static_clearance_pen = np.zeros(n_batch, dtype=np.float64)
+        static_collision_pen = np.zeros(n_batch, dtype=np.float64)
         if scene.static_obstacles:
             obs_xy = np.array([[o.x, o.y] for o in scene.static_obstacles], dtype=np.float64)
             obs_rad = np.array(
@@ -88,15 +105,16 @@ class HeuristicRuleScorer:
                 dtype=np.float64,
             )
             diff_s = xy[:, :, None, :] - obs_xy[None, None, :, :]  # (N, T, S, 2)
-            d_s = np.linalg.norm(diff_s, axis=-1) - obs_rad[None, None, :]
-            min_dist = np.minimum(min_dist, d_s.min(axis=(1, 2)))
+            d_s = (np.linalg.norm(diff_s, axis=-1) - obs_rad[None, None, :]).min(axis=(1, 2))
+            static_clearance_pen = np.where(
+                d_s < self.min_clearance_radius,
+                np.clip((self.min_clearance_radius - d_s) / self.min_clearance_radius, 0.0, 1.0),
+                0.0,
+            )
+            static_collision_pen = np.where(d_s < 1.0, 10.0, 0.0)
 
-        clearance_penalty = np.where(
-            min_dist < self.min_clearance_radius,
-            (self.min_clearance_radius - min_dist) / self.min_clearance_radius,
-            0.0,
-        )
-        hard_collision_penalty = np.where(min_dist < 1.0, 10.0, 0.0)
+        clearance_penalty = dyn_clearance_pen + static_clearance_pen
+        hard_collision_penalty = dyn_collision_pen + static_collision_pen
 
         # 3. Comfort penalty (longitudinal accel + lateral accel)
         lat_acc = np.abs((v**2) * curv)

@@ -22,10 +22,10 @@ motion_planner/
 ├── core/          # 统一状态向量、K-刚体包络、车型参数、状态机与 SE(2) 工具
 ├── env/           # 场景快照、修复版 STRtree OccupancyMap、2D ESDFMap
 ├── topology/      # 环路安全 DFS/Dijkstra 路由图与速度自适应 Bezier+CubicSpline 路径生成
-├── prediction/    # 多模态/可达集统一预测协议与恒速基线预测器
+├── prediction/    # 恒速基线、地图感知贝叶斯多模态预测器与运动学可达集不确定性管预测器
 ├── dynamics/      # 可插拔 MotionModel（单刚体自行车 / 铰接半挂车）、批量 LQR 与前向仿真器
-├── search/        # 强制动力学过滤的速度多项式采样器、确定性 TrajTree 与两层 Beam 搜索
-├── evaluation/    # K-刚体批量 SAT 碰撞检测、动态占用世界、修复版 TTC 与硬/软安全评价器
+├── search/        # 强制动力学过滤的速度多项式采样器、确定性 TrajTree 与概率风险感知 Beam 搜索
+├── evaluation/    # K-刚体批量 SAT 碰撞检测、动态占用世界、修复版 TTC 与硬门禁/长尾风险评价器
 ├── optimizer/     # 连续轨迹优化器协议（对接 MINCO / OT-MPC）与直通基线
 ├── shield/        # 全速域 SafetyShield 状态机（PASS_THROUGH / SOFT_BRAKE / HARD_EBRAKE / MRM）
 ├── adapters/      # 薄边界适配层（如 NuPlanAdapter，懒加载 nuplan）

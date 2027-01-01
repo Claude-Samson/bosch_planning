@@ -39,6 +39,7 @@ class SafetyEvaluator:
         comfort_limits: ComfortLimits | None = None,
         weights: dict[str, float] | None = None,
         min_mode_prob: float = 0.05,
+        hard_collision_mode_prob: float = 0.35,
         driving_direction_violation_dist: float = 4.0,
         max_overspeed_threshold: float = 2.23,
     ) -> None:
@@ -51,10 +52,13 @@ class SafetyEvaluator:
         self.weights = weights or {
             "progress": 5.0,
             "ttc_margin": 5.0,
+            "interaction_safety": 4.0,
             "speed_limit": 2.0,
             "comfort": 2.0,
         }
-        self.world_model = WorldModel(min_mode_prob=min_mode_prob)
+        self.min_mode_prob = float(min_mode_prob)
+        self.hard_collision_mode_prob = float(hard_collision_mode_prob)
+        self.world_model = WorldModel(min_mode_prob=self.min_mode_prob)
         self.driving_direction_violation_dist = float(driving_direction_violation_dist)
         self.max_overspeed_threshold = float(max_overspeed_threshold)
 
@@ -78,8 +82,8 @@ class SafetyEvaluator:
         envelope = self.motion_model.compute_envelope(rollout, include_margin=True)
         frames = self.world_model.build(scene, predictions, rollout.num_steps)
 
-        # 1. Hard collision check across all K bodies (SAT for OBBs + STRtree for red lights)
-        collision_free, time_to_collision = self._evaluate_physical_collisions(
+        # 1. Hard collision gate (prob >= hard_collision_mode_prob) + probabilistic tail risk
+        collision_free, time_to_collision, interaction_risk = self._evaluate_physical_collisions(
             envelope, frames, rollout.dt
         )
 
@@ -108,7 +112,7 @@ class SafetyEvaluator:
             rollout, envelope, frames
         )
 
-        # 5. Soft metrics: progress, speed_limit, comfort
+        # 5. Soft metrics: progress, interaction_safety, speed_limit, comfort
         progress_score = self._evaluate_progress(rollout, scene.reference_lines, hard_mask.is_feasible)
         speed_limit_score = self._evaluate_speed_limit(rollout, footprint_speed_limit)
         _, comfort_score = evaluate_comfort(rollout, self.comfort_limits)
@@ -116,6 +120,7 @@ class SafetyEvaluator:
         soft_scores = {
             "progress": progress_score,
             "ttc_margin": ttc_margin_score,
+            "interaction_safety": np.clip(1.0 - interaction_risk, 0.0, 1.0),
             "speed_limit": speed_limit_score,
             "comfort": comfort_score,
         }
@@ -144,38 +149,64 @@ class SafetyEvaluator:
         envelope: VehicleEnvelope,
         frames: list,
         dt: float,
-    ) -> tuple[BoolArray, F64Array]:
+    ) -> tuple[BoolArray, F64Array, F64Array]:
         n_batch = envelope.batch_size
         n_steps = envelope.num_steps
         n_bodies = envelope.num_bodies
 
         collision_free = np.ones(n_batch, dtype=bool)
         time_to_collision = np.full(n_batch, np.inf, dtype=np.float64)
+        # Track unique hit tokens -> probability per rollout to compute union risk across horizon
+        hit_token_probs: list[dict[str, float]] = [{} for _ in range(n_batch)]
 
         for t in range(1, n_steps):
             frame = frames[t]
             ego_t = envelope.body_corners[:, t]  # (N, K, 4, 2)
-            hit_t = np.zeros(n_batch, dtype=bool)
+            hard_hit_t = np.zeros(n_batch, dtype=bool)
 
             # Fast vectorized K-body SAT against all static + dynamic OBBs at frame t
             if len(frame.obb_corners) > 0:
                 sat_hits = sat_obb_intersect(ego_t, frame.obb_corners)  # (N, K, O)
-                hit_t |= sat_hits.any(axis=(1, 2))
+                obj_hits = sat_hits.any(axis=1)  # (N, O)
 
-            # Red-light polygon check via STRtree across all K bodies
+                hard_obj_mask = frame.obb_probs >= self.hard_collision_mode_prob
+                if np.any(hard_obj_mask):
+                    hard_hit_t |= (obj_hits & hard_obj_mask[None, :]).any(axis=-1)
+
+                # Record unique hit (token, prob) pairs for soft probabilistic risk aggregation
+                hit_rows, hit_cols = np.where(obj_hits)
+                for n_idx, o_idx in zip(hit_rows, hit_cols):
+                    tok = frame.obb_tokens[int(o_idx)]
+                    prob = float(frame.obb_probs[int(o_idx)])
+                    prev = hit_token_probs[int(n_idx)].get(tok, 0.0)
+                    if prob > prev:
+                        hit_token_probs[int(n_idx)][tok] = prob
+
+            # Red-light polygon check via STRtree across all K bodies (always hard, prob=1.0)
             if len(frame.red_light_map) > 0:
                 flat_polys = shapely.polygons(ego_t.reshape(n_batch * n_bodies, 4, 2))
                 res = frame.red_light_map.query(flat_polys, predicate="intersects")
                 if len(res) > 0 and len(res[0]) > 0:
                     hit_flat = np.asarray(res[0], dtype=np.int64)
                     hit_rollouts = hit_flat // n_bodies
-                    hit_t[hit_rollouts] = True
+                    hard_hit_t[hit_rollouts] = True
+                    for r_idx in np.unique(hit_rollouts):
+                        hit_token_probs[int(r_idx)]["__red_light__"] = 1.0
 
-            if np.any(hit_t):
-                collision_free[hit_t] = False
-                time_to_collision[hit_t] = np.minimum(time_to_collision[hit_t], t * dt)
+            if np.any(hard_hit_t):
+                collision_free[hard_hit_t] = False
+                time_to_collision[hard_hit_t] = np.minimum(time_to_collision[hard_hit_t], t * dt)
 
-        return collision_free, time_to_collision
+        # Compute union risk per rollout: 1 - prod(1 - p_tok)
+        interaction_risk = np.zeros(n_batch, dtype=np.float64)
+        for n_idx, tok_map in enumerate(hit_token_probs):
+            if tok_map:
+                surv = 1.0
+                for prob in tok_map.values():
+                    surv *= 1.0 - min(max(prob, 0.0), 1.0)
+                interaction_risk[n_idx] = 1.0 - surv
+
+        return collision_free, time_to_collision, interaction_risk
 
     def _evaluate_ttc_fixed(
         self,
@@ -215,12 +246,16 @@ class SafetyEvaluator:
                 future_frame = frames[future_t]
                 if len(future_frame.obb_corners) == 0:
                     continue
+                hard_mask_f = future_frame.obb_probs >= self.hard_collision_mode_prob
+                if not np.any(hard_mask_f):
+                    continue
+                hard_obbs = future_frame.obb_corners[hard_mask_f]
 
                 lookahead_s = step * dt
                 extrap_corners = (
                     ego_corners_t + (v_t * lookahead_s)[:, None, None, :]
                 )  # (N, K, 4, 2)
-                hits = sat_obb_intersect(extrap_corners, future_frame.obb_corners).any(axis=(1, 2))
+                hits = sat_obb_intersect(extrap_corners, hard_obbs).any(axis=(1, 2))
                 hits &= moving_mask
                 if np.any(hits):
                     min_ttc[hits] = np.minimum(min_ttc[hits], lookahead_s)
