@@ -28,6 +28,7 @@ motion_planner/
 ├── evaluation/    # K-刚体批量 SAT 碰撞检测、动态占用世界、修复版 TTC 与硬门禁/长尾风险评价器
 ├── optimizer/     # SANDO 风格 K-刚体 2D 时空安全走廊（精确航向区间内缩）+ 含挂车伴随反传的五次 MINCO 优化器
 ├── shield/        # 全速域 SafetyShield 状态机（PASS_THROUGH / SOFT_BRAKE / HARD_EBRAKE / MRM）
+├── sim/           # 离线滚动闭环仿真器、4 类标准交互场景、零依赖 SVG 可视化与指标基准套件
 ├── adapters/      # 薄边界适配层（如 NuPlanAdapter，懒加载 nuplan）
 └── pipeline.py    # 顶层依赖注入组合器 MotionPlanningPipeline
 tests/             # 单元测试、原仓库缺陷回归测试与乘用车/半挂车端到端闭环测试
@@ -40,6 +41,8 @@ tests/             # 单元测试、原仓库缺陷回归测试与乘用车/半�
 ```bash
 pip install -e ".[dev]"
 pytest -v tests/
+# 运行离线闭环多车型/多场景基准对比表
+python -m motion_planner.sim.benchmark
 ```
 
 最小调用示例（可在单刚体乘用车与铰接半挂车之间一行切换）：

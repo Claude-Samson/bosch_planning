@@ -551,18 +551,26 @@ class RoadCorridorBuilder2D:
 
         # Widen corridor bounds to include neighboring scene reference lines if present
         if len(scene.reference_lines) > 1:
-            centers = np.column_stack([cx, cy])
-            normals = np.column_stack([-np.sin(cyaw), np.cos(cyaw)])
+            centers = np.column_stack([cx, cy])  # (P, 2)
+            normals = np.column_stack([-np.sin(cyaw), np.cos(cyaw)])  # (P, 2)
             for other in scene.reference_lines:
                 if len(other.xy) < 2:
                     continue
-                for k in range(len(centers)):
-                    d_all = np.linalg.norm(other.xy - centers[k][None, :], axis=-1)
-                    j = int(np.argmin(d_all))
-                    if float(d_all[j]) < 10.0:
-                        lat = float(np.dot(other.xy[j] - centers[k], normals[k]))
-                        lw[k] = max(lw[k], lat + float(other.left_width[j]))
-                        rw[k] = max(rw[k], -lat + float(other.right_width[j]))
+                sub_step = max(len(other.xy) // 120, 1)
+                o_xy = other.xy[::sub_step]
+                o_lw = other.left_width[::sub_step]
+                o_rw = other.right_width[::sub_step]
+                diff = o_xy[None, :, :] - centers[:, None, :]  # (P, Q, 2)
+                d2 = np.sum(diff * diff, axis=-1)              # (P, Q)
+                nearest_j = np.argmin(d2, axis=-1)
+                min_d2 = d2[np.arange(len(centers)), nearest_j]
+                close = min_d2 < 100.0
+                if np.any(close):
+                    idx_c = np.where(close)[0]
+                    j_c = nearest_j[idx_c]
+                    lat = np.sum((o_xy[j_c] - centers[idx_c]) * normals[idx_c], axis=-1)
+                    lw[idx_c] = np.maximum(lw[idx_c], lat + o_lw[j_c])
+                    rw[idx_c] = np.maximum(rw[idx_c], -lat + o_rw[j_c])
 
         nx = -np.sin(cyaw)
         ny = np.cos(cyaw)
@@ -642,15 +650,24 @@ class RoadCorridorBuilder2D:
         # Collect nearby entities: (dist, sort_group, entity_id, x_seg, q_obs, verts, is_poly)
         ranked: list[tuple[float, int, int, F64Array, F64Array, F64Array, bool]] = []
 
-        for idx, (e0, e1) in enumerate(curb_edges):
-            if float(np.linalg.norm(_closest_point_on_segment(midpoint, e0, e1) - midpoint)) > (
-                local_radius + 0.5 * seg_len
-            ):
-                continue
-            d, x_seg, q_obs = _closest_segment_to_segment(seg_start, seg_end, e0, e1)
-            ranked.append((d, 1, idx, x_seg, q_obs, np.stack([e0, e1], axis=0), False))
+        if curb_edges:
+            e0_arr = np.array([e[0] for e in curb_edges], dtype=np.float64)
+            e1_arr = np.array([e[1] for e in curb_edges], dtype=np.float64)
+            e_mid = 0.5 * (e0_arr + e1_arr)
+            e_half = 0.5 * np.linalg.norm(e1_arr - e0_arr, axis=-1)
+            d_mid = np.linalg.norm(e_mid - midpoint[None, :], axis=-1)
+            near_curb_idx = np.where(d_mid <= local_radius + 0.5 * seg_len + e_half)[0]
+            for idx in near_curb_idx:
+                e0 = e0_arr[int(idx)]
+                e1 = e1_arr[int(idx)]
+                d, x_seg, q_obs = _closest_segment_to_segment(seg_start, seg_end, e0, e1)
+                if d <= local_radius:
+                    ranked.append((d, 1, int(idx), x_seg, q_obs, np.stack([e0, e1], axis=0), False))
 
         for obs_id, verts in obstacles:
+            d_rough = float(np.linalg.norm(np.mean(verts, axis=0) - midpoint))
+            if d_rough > local_radius + 15.0:
+                continue
             d, x_seg, q_obs = _closest_segment_to_polygon(seg_start, seg_end, verts)
             if d > local_radius:
                 continue

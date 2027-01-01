@@ -697,11 +697,12 @@ class MincoTrajectoryOptimizer:
     ) -> F64Array:
         if len(corridor_ref.xy) == 0:
             return np.full(len(seed_xy), vehicle_max_speed, dtype=np.float64)
-        limits = np.empty(len(seed_xy), dtype=np.float64)
-        for i, pt in enumerate(seed_xy):
-            j = int(np.argmin(np.linalg.norm(corridor_ref.xy - pt[None, :], axis=-1)))
-            limits[i] = min(float(corridor_ref.speed_limit[j]), vehicle_max_speed)
-        return limits
+        stride = max(len(corridor_ref.xy) // 160, 1)
+        r_xy = corridor_ref.xy[::stride]
+        r_spd = corridor_ref.speed_limit[::stride]
+        diff = seed_xy[:, None, :] - r_xy[None, :, :]
+        j = np.argmin(np.sum(diff * diff, axis=-1), axis=-1)
+        return np.minimum(r_spd[j], vehicle_max_speed)
 
     def _reconstruct_states(
         self,
